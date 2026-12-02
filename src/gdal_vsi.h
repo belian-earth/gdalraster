@@ -40,6 +40,10 @@ SEXP vsi_stat(const Rcpp::CharacterVector &filename, const std::string &info);
 Rcpp::LogicalVector vsi_stat_exists(const Rcpp::CharacterVector &filenames);
 Rcpp::CharacterVector vsi_stat_type(const Rcpp::CharacterVector &filenames);
 Rcpp::NumericVector vsi_stat_size(const Rcpp::CharacterVector &filenames);
+Rcpp::List vsi_read_ranges(const Rcpp::CharacterVector &filenames,
+                           const Rcpp::List &offsets,
+                           const Rcpp::List &sizes,
+                           int num_threads);
 int vsi_rename(const Rcpp::CharacterVector &oldpath,
                const Rcpp::CharacterVector &newpath);
 

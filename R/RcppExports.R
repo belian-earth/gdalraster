@@ -2331,6 +2331,54 @@ vsi_stat_size <- function(filenames) {
     .Call(`_gdalraster_vsi_stat_size`, filenames)
 }
 
+#' Read ranges of bytes from several files in parallel
+#'
+#' `vsi_read_ranges()` reads several ranges of bytes from each of several
+#' files, reading the files in parallel on a pool of threads. Each file's
+#' ranges are read in one call to `VSIFReadMultiRangeL()` in the GDAL Common
+#' Portability Library, which on network file systems (e.g., /vsicurl/,
+#' /vsis3/, /vsigs/, /vsiaz/) requests a file's ranges in parallel and merges
+#' adjacent ones.
+#'
+#' @details
+#' A file's ranges may be given in any order, but must not overlap. A range
+#' of size zero is returned as `raw(0)`, and a file with no ranges of nonzero
+#' size is not opened.
+#'
+#' GDAL errors raised while reading are reported once all files have been
+#' read, through the same handler as for other functions. The call cannot be
+#' interrupted before it returns: the `GDAL_HTTP_TIMEOUT` configuration option
+#' bounds how long a network read can take (see [set_config_option()]).
+#'
+#' @param filenames Character vector of filenames.
+#' @param offsets A list of the same length as `filenames`, holding for each
+#' file a numeric vector of byte offsets (may be `bit64::integer64`).
+#' @param sizes A list of the same length as `filenames`, holding for each
+#' file a numeric vector of range sizes in bytes, of the same length as its
+#' offsets (may be `bit64::integer64`).
+#' @param num_threads Integer scalar. The number of files read at once.
+#' Defaults to `10`, the default number of threads for parallel transfers in
+#' `VSISync()` (see [vsi_sync()]).
+#' @returns A list of the same length as `filenames`, holding for each file a
+#' list of raw vectors with its ranges in the order given, or `NULL` if the
+#' file could not be opened or its ranges could not be read.
+#'
+#' @seealso
+#' [VSIFile], [vsi_stat()]
+#'
+#' @examples
+#' elev_file <- system.file("extdata/storml_elev.tif", package="gdalraster")
+#' tcc_file <- system.file("extdata/storml_tcc.tif", package="gdalraster")
+#'
+#' # the TIFF header of each file, and 16 more bytes of the first
+#' x <- vsi_read_ranges(c(elev_file, tcc_file),
+#'                      offsets = list(c(0, 400), 0),
+#'                      sizes = list(c(8, 16), 8))
+#' str(x)
+vsi_read_ranges <- function(filenames, offsets, sizes, num_threads = 10L) {
+    .Call(`_gdalraster_vsi_read_ranges`, filenames, offsets, sizes, num_threads)
+}
+
 #' Rename a file
 #'
 #' `vsi_rename()` renames a file object in the file system. The GDAL

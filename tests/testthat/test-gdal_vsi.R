@@ -94,6 +94,113 @@ test_that("vsi_unlink_batch works", {
     expect_vector(vsi_unlink_batch(c(tmp_elev, tmp_tcc)), logical(), 2)
 })
 
+test_that("vsi_read_ranges works", {
+    lcp_file <- system.file("extdata/storm_lake.lcp", package="gdalraster")
+    elev_file <- system.file("extdata/storml_elev.tif", package="gdalraster")
+    mem_file <- "/vsimem/vsi_read_ranges_test.bin"
+    bytes <- as.raw(0:255)
+    vf <- new(VSIFile, mem_file, "w+")
+    vf$write(bytes)
+    vf$close()
+    on.exit(vsi_unlink(mem_file), add = TRUE)
+
+    read_at <- function(f, offsets, sizes) {
+        vf <- new(VSIFile, f)
+        on.exit(vf$close())
+        Map(function(o, s) {
+            vf$seek(o, SEEK_SET)
+            vf$read(s)
+        }, offsets, sizes)
+    }
+    lcp_size <- as.numeric(vsi_stat(lcp_file, "size"))
+    files <- c(lcp_file, elev_file, mem_file)
+    # out of order, adjacent, at the end of the file
+    offsets <- list(c(4172, 0, 6804, lcp_size - 8), c(4, 0), c(200, 10, 15))
+    sizes <- list(c(32, 12, 25, 8), c(4, 4), c(56, 5, 1))
+    expected <- Map(read_at, files, offsets, sizes)
+    names(expected) <- NULL
+    for (n in c(1, 2, 10)) {
+        expect_identical(vsi_read_ranges(files, offsets, sizes, n), expected)
+    }
+    expect_equal(rawToChar(vsi_read_ranges(lcp_file, list(6804),
+                                           list(25))[[1]][[1]]),
+                 "LCP file created by GDAL.")
+    # integer64 offsets and sizes
+    expect_identical(
+        vsi_read_ranges(files, lapply(offsets, bit64::as.integer64),
+                        lapply(sizes, bit64::as.integer64)),
+        expected)
+    # many files on many threads
+    many <- rep(files, 10)
+    expect_identical(
+        vsi_read_ranges(many, rep(offsets, 10), rep(sizes, 10), 8),
+        rep(expected, 10))
+
+    # empty ranges anywhere, and a file with none is not opened
+    nonexistent <- file.path(tempdir(), "nonexistent.bin")
+    expect_identical(
+        vsi_read_ranges(c(mem_file, nonexistent), list(c(4, 0, 6), 1),
+                        list(c(0, 12, 0), 0)),
+        list(list(raw(0), bytes[1:12], raw(0)), list(raw(0))))
+    expect_identical(vsi_read_ranges(character(0), list(), list()), list())
+
+    # a file that fails is NULL, the others are read
+    push_error_handler("quiet")
+    x <- vsi_read_ranges(c(mem_file, nonexistent, mem_file, lcp_file),
+                         list(0, 0, 250, 0), list(4, 4, 16, 4), 4)
+    pop_error_handler()
+    expect_identical(x[[1]], list(bytes[1:4]))
+    expect_null(x[[2]])
+    expect_null(x[[3]])
+    expect_identical(x[[4]], read_at(lcp_file, 0, 4))
+    expect_condition(vsi_read_ranges(nonexistent, list(0), list(4)),
+                     "failed to open")
+
+    # invalid input
+    expect_error(vsi_read_ranges(files, offsets[1:2], sizes),
+                 "same length as 'filenames'")
+    expect_error(vsi_read_ranges(mem_file, list(c(0, 4)), list(4)),
+                 "must have the same length")
+    expect_error(vsi_read_ranges(mem_file, list(c(0, 8)), list(c(12, 4))),
+                 "must not overlap")
+    expect_error(vsi_read_ranges(mem_file, list(-1), list(4)), "negative")
+    expect_error(vsi_read_ranges(mem_file, list(bit64::as.integer64(-1)),
+                                 list(4)),
+                 "negative")
+    expect_error(vsi_read_ranges(mem_file, list(NA_real_), list(4)),
+                 "missing")
+    expect_error(vsi_read_ranges(mem_file, list(2^60), list(4)),
+                 "out of range")
+    expect_error(vsi_read_ranges(NA_character_, list(0), list(4)),
+                 "missing")
+    expect_error(vsi_read_ranges(mem_file, list(0), list(4), 0),
+                 "positive integer")
+})
+
+test_that("vsi_read_ranges works on /vsicurl/", {
+    skip_on_cran()
+
+    base_url <- "/vsicurl/https://raw.githubusercontent.com/firelab/gdalraster/main/sample-data/"
+    files <- paste0(base_url, c("lf_fbfm40_220_mt_hood_utm.tif",
+                                "landsat_c2ard_sr_mt_hood_jul2022_utm.tif"))
+    size <- as.numeric(vsi_stat_size(files))
+    offsets <- lapply(size, function(s) c(s - 4096, 0, 65536))
+    sizes <- rep(list(c(4096, 16, 1000)), 2)
+    x <- vsi_read_ranges(files, offsets, sizes)
+    expect_length(x, 2)
+    for (i in 1:2) {
+        expect_identical(lengths(x[[i]]), as.integer(sizes[[i]]))
+        # TIFF magic number, either byte order
+        expect_true(rawToChar(x[[i]][[2]][1:2]) %in% c("II", "MM"))
+        vf <- new(VSIFile, files[i])
+        for (k in 1:3) {
+            vf$seek(offsets[[i]][k], SEEK_SET)
+            expect_identical(x[[i]][[k]], vf$read(sizes[[i]][k]))
+        }
+        vf$close()
+    }
+})
+
 test_that("vsi_mkdir and vsi_rmdir work", {
     new_dir <- file.path(tempdir(), "newdir")
     expect_equal(vsi_mkdir(new_dir), 0)

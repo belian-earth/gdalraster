@@ -182,6 +182,7 @@ reference:
   - vsi_is_local
   - vsi_mkdir
   - vsi_read_dir
+  - vsi_read_ranges
   - vsi_rename
   - vsi_rmdir
   - vsi_set_path_option

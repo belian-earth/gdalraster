@@ -9,12 +9,20 @@
 #include <RcppInt64>
 
 #include <gdal.h>
+#include <cpl_error.h>
 #include <cpl_port.h>
 #include <cpl_string.h>
 #include <cpl_vsi.h>
+#include <cpl_vsi_error.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include "gdalraster.h"
@@ -856,6 +864,247 @@ Rcpp::NumericVector vsi_stat_size(const Rcpp::CharacterVector &filenames) {
     }
 
     return Rcpp::wrap(ret);
+}
+
+
+// A GDAL error raised while reading a file in vsi_read_ranges(), held
+// until it can be raised on the main thread.
+struct read_ranges_error_ {
+    CPLErr err_class;
+    CPLErrorNum err_no;
+    std::string msg;
+};
+
+// One file's read in vsi_read_ranges(): its ranges in ascending order of
+// offset, the buffers they are read into, and the outcome.
+struct read_ranges_job_ {
+    std::string filename;
+    std::vector<void *> data;
+    std::vector<vsi_l_offset> offsets;
+    std::vector<size_t> sizes;
+    bool ok = false;
+    std::vector<read_ranges_error_> errors;
+};
+
+static void CPL_STDCALL read_ranges_error_handler_(CPLErr err_class,
+                                                   CPLErrorNum err_no,
+                                                   const char *msg) {
+    if (err_class == CE_None || err_class == CE_Debug)
+        return;
+    try {
+        static_cast<std::vector<read_ranges_error_> *>(
+            CPLGetErrorHandlerUserData())->push_back(
+                {err_class, err_no, msg ? msg : ""});
+    }
+    catch (...) {
+    }
+}
+
+// Reads one file's ranges. Runs on a worker thread, so it must not call the
+// R API: GDAL errors go to a handler on this thread's own handler stack.
+static void read_ranges_run_(read_ranges_job_ *job) {
+    if (job->data.empty()) {
+        job->ok = true;
+        return;
+    }
+    CPLPushErrorHandlerEx(read_ranges_error_handler_, &job->errors);
+    try {
+        VSIErrorReset();
+        VSILFILE *fp = VSIFOpenExL(job->filename.c_str(), "rb", TRUE);
+        if (fp == nullptr) {
+            if (job->errors.empty()) {
+                job->errors.push_back(
+                    {CE_Failure, CPLE_OpenFailed,
+                     "failed to open " + job->filename + ": " +
+                     std::string(VSIGetLastErrorMsg())});
+            }
+        }
+        else {
+            job->ok = VSIFReadMultiRangeL(static_cast<int>(job->data.size()),
+                                          job->data.data(),
+                                          job->offsets.data(),
+                                          job->sizes.data(), fp) == 0;
+            VSIFCloseL(fp);
+            if (!job->ok && job->errors.empty()) {
+                job->errors.push_back(
+                    {CE_Failure, CPLE_FileIO,
+                     "failed to read ranges of " + job->filename});
+            }
+        }
+    }
+    catch (...) {
+        job->ok = false;
+    }
+    CPLPopErrorHandler();
+}
+
+static int64_t nonneg_int64_at_(const Rcpp::NumericVector &x, bool is_i64,
+                                R_xlen_t i, const std::string &arg) {
+    int64_t value = -1;
+    if (is_i64) {
+        value = Rcpp::fromInteger64(x[i]);
+    }
+    else {
+        const double tmp = x[i];
+        if (std::isnan(tmp))
+            Rcpp::stop("'" + arg + "' cannot contain missing values");
+        if (tmp > MAX_INT_AS_R_NUMERIC_)
+            Rcpp::stop("'" + arg + "' given as type double is out of range");
+        value = static_cast<int64_t>(tmp);
+    }
+    if (value < 0)
+        Rcpp::stop("'" + arg + "' cannot contain negative numbers");
+
+    return value;
+}
+
+//' Read ranges of bytes from several files in parallel
+//'
+//' `vsi_read_ranges()` reads several ranges of bytes from each of several
+//' files, reading the files in parallel on a pool of threads. Each file's
+//' ranges are read in one call to `VSIFReadMultiRangeL()` in the GDAL Common
+//' Portability Library, which on network file systems (e.g., /vsicurl/,
+//' /vsis3/, /vsigs/, /vsiaz/) requests a file's ranges in parallel and merges
+//' adjacent ones.
+//'
+//' @details
+//' A file's ranges may be given in any order, but must not overlap. A range
+//' of size zero is returned as `raw(0)`, and a file with no ranges of nonzero
+//' size is not opened.
+//'
+//' GDAL errors raised while reading are reported once all files have been
+//' read, through the same handler as for other functions. The call cannot be
+//' interrupted before it returns: the `GDAL_HTTP_TIMEOUT` configuration option
+//' bounds how long a network read can take (see [set_config_option()]).
+//'
+//' @param filenames Character vector of filenames.
+//' @param offsets A list of the same length as `filenames`, holding for each
+//' file a numeric vector of byte offsets (may be `bit64::integer64`).
+//' @param sizes A list of the same length as `filenames`, holding for each
+//' file a numeric vector of range sizes in bytes, of the same length as its
+//' offsets (may be `bit64::integer64`).
+//' @param num_threads Integer scalar. The number of files read at once.
+//' Defaults to `10`, the default number of threads for parallel transfers in
+//' `VSISync()` (see [vsi_sync()]).
+//' @returns A list of the same length as `filenames`, holding for each file a
+//' list of raw vectors with its ranges in the order given, or `NULL` if the
+//' file could not be opened or its ranges could not be read.
+//'
+//' @seealso
+//' [VSIFile], [vsi_stat()]
+//'
+//' @examples
+//' elev_file <- system.file("extdata/storml_elev.tif", package="gdalraster")
+//' tcc_file <- system.file("extdata/storml_tcc.tif", package="gdalraster")
+//'
+//' # the TIFF header of each file, and 16 more bytes of the first
+//' x <- vsi_read_ranges(c(elev_file, tcc_file),
+//'                      offsets = list(c(0, 400), 0),
+//'                      sizes = list(c(8, 16), 8))
+//' str(x)
+// [[Rcpp::export()]]
+Rcpp::List vsi_read_ranges(const Rcpp::CharacterVector &filenames,
+                           const Rcpp::List &offsets,
+                           const Rcpp::List &sizes,
+                           int num_threads = 10) {
+
+    const R_xlen_t n_files = filenames.size();
+    if (offsets.size() != n_files || sizes.size() != n_files)
+        Rcpp::stop("'offsets' and 'sizes' must be lists of the same length "
+                   "as 'filenames'");
+    if (num_threads == NA_INTEGER || num_threads < 1)
+        Rcpp::stop("'num_threads' must be a positive integer");
+
+    // buffers are R raw vectors made here, on the main thread, and filled
+    // by the workers, which call no R API
+    std::vector<read_ranges_job_> jobs(n_files);
+    Rcpp::List out(n_files);
+    for (R_xlen_t i = 0; i < n_files; ++i) {
+        const std::string at = "[[" + std::to_string(i + 1) + "]]";
+        if (Rcpp::CharacterVector::is_na(filenames[i]))
+            Rcpp::stop("'filenames' cannot contain missing values");
+        jobs[i].filename = Rcpp::as<std::string>(check_gdal_filename(
+            Rcpp::CharacterVector::create(filenames[i])));
+
+        const Rcpp::NumericVector off = offsets[i];
+        const Rcpp::NumericVector sz = sizes[i];
+        const R_xlen_t n = off.size();
+        if (sz.size() != n)
+            Rcpp::stop("'offsets" + at + "' and 'sizes" + at +
+                       "' must have the same length");
+        if (n > std::numeric_limits<int>::max())
+            Rcpp::stop("too many ranges in 'offsets" + at + "'");
+
+        const bool off_i64 = Rcpp::isInteger64(off);
+        const bool sz_i64 = Rcpp::isInteger64(sz);
+        std::vector<vsi_l_offset> offsets_in(n);
+        std::vector<size_t> sizes_in(n);
+        std::vector<R_xlen_t> order;
+        for (R_xlen_t k = 0; k < n; ++k) {
+            offsets_in[k] = static_cast<vsi_l_offset>(
+                nonneg_int64_at_(off, off_i64, k, "offsets" + at));
+            const int64_t size =
+                nonneg_int64_at_(sz, sz_i64, k, "sizes" + at);
+            if (size > static_cast<int64_t>(R_XLEN_T_MAX))
+                Rcpp::stop("'sizes" + at +
+                           "' exceeds the maximum length of a raw vector");
+            sizes_in[k] = static_cast<size_t>(size);
+            if (size > 0)
+                order.push_back(k);
+        }
+
+        // VSIFReadMultiRangeL() requires ranges in ascending order of offset
+        // that do not overlap
+        std::stable_sort(order.begin(), order.end(),
+                         [&offsets_in](R_xlen_t a, R_xlen_t b) {
+                             return offsets_in[a] < offsets_in[b];
+                         });
+        for (size_t k = 1; k < order.size(); ++k) {
+            const R_xlen_t prev = order[k - 1];
+            if (sizes_in[prev] > offsets_in[order[k]] - offsets_in[prev])
+                Rcpp::stop("ranges in 'offsets" + at + "' must not overlap");
+        }
+
+        Rcpp::List ranges(n);
+        for (R_xlen_t k = 0; k < n; ++k)
+            ranges[k] = Rcpp::RawVector(Rcpp::no_init(sizes_in[k]));
+        for (R_xlen_t k : order) {
+            jobs[i].data.push_back(RAW(VECTOR_ELT(ranges, k)));
+            jobs[i].offsets.push_back(offsets_in[k]);
+            jobs[i].sizes.push_back(sizes_in[k]);
+        }
+        out[i] = ranges;
+    }
+
+    // the calling thread reads too, and reads alone if no thread can start
+    std::atomic<size_t> next(0);
+    auto work = [&jobs, &next]() {
+        for (size_t j = next++; j < jobs.size(); j = next++)
+            read_ranges_run_(&jobs[j]);
+    };
+    std::vector<std::thread> threads;
+    const size_t n_threads =
+        std::min(static_cast<size_t>(num_threads), jobs.size());
+    for (size_t t = 1; t < n_threads; ++t) {
+        try {
+            threads.emplace_back(work);
+        }
+        catch (const std::system_error &) {
+            break;
+        }
+    }
+    work();
+    for (auto &th : threads)
+        th.join();
+
+    for (R_xlen_t i = 0; i < n_files; ++i) {
+        for (const auto &e : jobs[i].errors)
+            CPLError(e.err_class, e.err_no, "%s", e.msg.c_str());
+        if (!jobs[i].ok)
+            out[i] = R_NilValue;
+    }
+
+    return out;
 }
 
 

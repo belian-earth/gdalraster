@@ -1046,6 +1046,20 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// vsi_read_ranges
+Rcpp::List vsi_read_ranges(const Rcpp::CharacterVector& filenames, const Rcpp::List& offsets, const Rcpp::List& sizes, int num_threads);
+RcppExport SEXP _gdalraster_vsi_read_ranges(SEXP filenamesSEXP, SEXP offsetsSEXP, SEXP sizesSEXP, SEXP num_threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< const Rcpp::CharacterVector& >::type filenames(filenamesSEXP);
+    Rcpp::traits::input_parameter< const Rcpp::List& >::type offsets(offsetsSEXP);
+    Rcpp::traits::input_parameter< const Rcpp::List& >::type sizes(sizesSEXP);
+    Rcpp::traits::input_parameter< int >::type num_threads(num_threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(vsi_read_ranges(filenames, offsets, sizes, num_threads));
+    return rcpp_result_gen;
+END_RCPP
+}
 // vsi_rename
 int vsi_rename(const Rcpp::CharacterVector& oldpath, const Rcpp::CharacterVector& newpath);
 RcppExport SEXP _gdalraster_vsi_rename(SEXP oldpathSEXP, SEXP newpathSEXP) {
@@ -2795,6 +2809,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_gdalraster_vsi_stat_exists", (DL_FUNC) &_gdalraster_vsi_stat_exists, 1},
     {"_gdalraster_vsi_stat_type", (DL_FUNC) &_gdalraster_vsi_stat_type, 1},
     {"_gdalraster_vsi_stat_size", (DL_FUNC) &_gdalraster_vsi_stat_size, 1},
+    {"_gdalraster_vsi_read_ranges", (DL_FUNC) &_gdalraster_vsi_read_ranges, 4},
     {"_gdalraster_vsi_rename", (DL_FUNC) &_gdalraster_vsi_rename, 2},
     {"_gdalraster_vsi_get_fs_prefixes", (DL_FUNC) &_gdalraster_vsi_get_fs_prefixes, 0},
     {"_gdalraster_vsi_get_fs_options_", (DL_FUNC) &_gdalraster_vsi_get_fs_options_, 1},
